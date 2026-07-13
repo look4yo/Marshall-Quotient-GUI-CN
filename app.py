@@ -1,6 +1,7 @@
 import json
 import sys
 import threading
+import warnings
 from pathlib import Path
 
 import dill
@@ -379,9 +380,11 @@ if st.button("预测三个目标", use_container_width=True):
         try:
             scaled_input = scaler.transform(input_frame)
             scaled_frame = pd.DataFrame(scaled_input, columns=FEATURES)
-            mq_prediction = MQ_voting_model.predict(scaled_input)[0]
-            ms_prediction = MS_voting_model.predict(scaled_input)[0]
-            fv_prediction = FV_voting_model.predict(scaled_input)[0]
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="X does not have valid feature names")
+                mq_prediction = MQ_voting_model.predict(scaled_input)[0]
+                ms_prediction = MS_voting_model.predict(scaled_input)[0]
+                fv_prediction = FV_voting_model.predict(scaled_input)[0]
 
             st.session_state["mq_prediction"] = float(mq_prediction)
             st.session_state["ms_prediction"] = float(ms_prediction)

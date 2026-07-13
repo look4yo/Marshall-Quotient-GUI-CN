@@ -2,6 +2,10 @@
 
 这是纤维增强沥青混凝土 (FRAC) 多目标预测系统的独立 Streamlit 中文部署版本。
 
+## 在线访问
+
+[https://marshall-quotient-gui-cn.streamlit.app/](https://marshall-quotient-gui-cn.streamlit.app/)
+
 ## 功能
 
 - 输入 15 个配合比和材料参数。
@@ -25,6 +29,9 @@ app.py
 ```
 
 本仓库包含 `packages.txt`，用于在 Linux 云端安装 `fonts-noto-cjk`，避免中文 Matplotlib 图表显示为方框。
+部署环境固定使用 Python 3.12，Python 依赖版本记录在 `requirements.txt` 中。
+
+部署版会缓存模型和解释器、检测未拉取的 Git LFS 指针、提示训练域外输入，并在 SHAP 解释失败时保留预测和 LCA 功能。SHAP 图基于代理树模型，只用于局部关联解释，不代表完整 Voting 集成的严格贡献或因果关系。
 
 ## 模型文件
 
