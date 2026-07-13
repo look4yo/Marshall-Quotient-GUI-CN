@@ -1,5 +1,4 @@
 import json
-import sys
 import threading
 import warnings
 from pathlib import Path
@@ -13,7 +12,6 @@ matplotlib.use("Agg")
 import numpy as np
 import pandas as pd
 import shap
-import sklearn
 import streamlit as st
 from matplotlib import font_manager
 import matplotlib.pyplot as plt
@@ -129,13 +127,10 @@ def load_training_domain():
 
 
 try:
-    ARTIFACTS, artifact_diagnostics = load_artifacts()
+    ARTIFACTS, _ = load_artifacts()
     training_domain = load_training_domain()
-except Exception as exc:
-    st.error("模型资源加载失败，应用暂时无法提供预测。请检查部署日志和 Git LFS 模型文件。")
-    with st.expander("部署诊断信息", expanded=True):
-        st.code(f"{type(exc).__name__}: {exc}")
-        st.write({name: filename for name, filename in MODEL_FILES.items()})
+except Exception:
+    st.error("模型资源加载失败，应用暂时无法提供预测。")
     st.stop()
 
 MQ_voting_model = ARTIFACTS["MQ_model"]
@@ -152,7 +147,6 @@ st.markdown(
     "</div>",
     unsafe_allow_html=True
 )
-st.caption("本工具用于材料配合比初筛与科研辅助，不替代标准试验、工程设计审查或现场验证。")
 # 1、特征输入
 st.markdown(
     "<div style='background-color:orange;padding:1px 10px;border-radius:5px;display:inline-block;margin-top:20px;margin-bottom:20px;'>"
@@ -286,20 +280,6 @@ def calculate_shap_results(original_input):
     return results
 
 
-with st.expander("部署诊断信息"):
-    st.write(
-        {
-            "Python": sys.version.split()[0],
-            "Streamlit": st.__version__,
-            "scikit-learn": sklearn.__version__,
-            "SHAP": shap.__version__,
-            "特征顺序": FEATURES,
-            "训练数据行数": training_domain["source"]["rows"],
-        }
-    )
-    st.dataframe(pd.DataFrame(artifact_diagnostics), hide_index=True, use_container_width=True)
-
-
 # 创建三列布局
 col1, col2, col3 = st.columns(3)
 
@@ -394,7 +374,7 @@ if st.button("预测三个目标", use_container_width=True):
             st.session_state["shap_results"] = calculate_shap_results(input_frame.values.astype(float))
             prediction_submitted = True
         except Exception as exc:
-            status_placeholder.error("预测失败，请查看部署诊断信息。")
+            status_placeholder.error("预测失败，请重试。")
             with st.expander("预测错误详情", expanded=True):
                 st.code(f"{type(exc).__name__}: {exc}")
 
@@ -463,10 +443,6 @@ st.markdown(
 )
 
 if 'mq_prediction' in st.session_state:
-    st.info(
-        "SHAP 图由各目标对应的代理树模型生成，用于说明模型学习到的局部关联；"
-        "它不等同于完整 Voting 集成的严格贡献，也不代表因果关系。"
-    )
     original_input = np.asarray(st.session_state["input_data"], dtype=float)
     shap_results = st.session_state.get("shap_results") or calculate_shap_results(original_input)
     st.session_state["shap_results"] = shap_results
@@ -720,7 +696,6 @@ def render_lca_results(original_input, mq_value):
         styled_metric("矿粉含量", f"{lca_result['Filler content']:.2f} %")
 
     st.header("LCA 结果")
-    st.caption(f"成本按固定汇率 1 USD = {USD_TO_CNY:.2f} CNY 换算，仅用于界面展示。")
     result_columns = st.columns(3)
     with result_columns[0]:
         styled_metric("总成本", f"{total_cost_cny:.2f} CNY/kg")
