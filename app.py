@@ -1,15 +1,40 @@
-import streamlit as st
+import json
+import sys
+import threading
+from pathlib import Path
+
+import dill
 import joblib
+import matplotlib
+
+matplotlib.use("Agg")
+
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
-from matplotlib import font_manager
 import shap
-import dill
-import os
+import sklearn
+import streamlit as st
+from matplotlib import font_manager
+import matplotlib.pyplot as plt
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODELS_DIR = os.path.join(BASE_DIR, 'models')
+BASE_DIR = Path(__file__).resolve().parent
+MODELS_DIR = BASE_DIR / "models"
+DOMAIN_PATH = BASE_DIR / "training_domain.json"
+FEATURES = [
+    "Pe", "Du", "SP", "AC", "AV", "VMA", "VFA", "Ag2.36", "Ag4.75",
+    "Ag9.5", "FT", "FC", "FL", "TS", "MT",
+]
+MODEL_FILES = {
+    "MQ model": "MQ_voting_model.joblib",
+    "MS model": "MS_voting_model.joblib",
+    "FV model": "FV_voting_model.joblib",
+    "MQ explainer": "MQ_explainer.dill",
+    "MS explainer": "MS_explainer.dill",
+    "FV explainer": "FV_explainer.dill",
+    "scaler": "scaler.joblib",
+}
+
+st.set_page_config(page_title="多目标预测系统", layout="wide")
 
 # 显示中文和负号
 CHINESE_FONT_CANDIDATES = [
@@ -26,52 +51,107 @@ CHINESE_FONT_CANDIDATES = [
     "Arial Unicode MS",
 ]
 
-try:
-    font_manager.fontManager = font_manager._load_fontmanager(try_read_cache=False)
-except Exception:
-    pass
+@st.cache_resource
+def detect_chinese_fonts():
+    try:
+        font_manager.fontManager = font_manager._load_fontmanager(try_read_cache=False)
+    except Exception:
+        pass
+    available_fonts = {font.name for font in font_manager.fontManager.ttflist}
+    preferred_fonts = [font for font in CHINESE_FONT_CANDIDATES if font in available_fonts]
+    dynamic_fonts = sorted(
+        font
+        for font in available_fonts
+        if any(token in font for token in ["Noto Sans CJK", "Noto Serif CJK", "Source Han", "WenQuanYi"])
+    )
+    return list(dict.fromkeys(preferred_fonts + dynamic_fonts))
 
-available_fonts = {font.name for font in font_manager.fontManager.ttflist}
-preferred_fonts = [font for font in CHINESE_FONT_CANDIDATES if font in available_fonts]
-dynamic_fonts = sorted(
-    font
-    for font in available_fonts
-    if any(token in font for token in ["Noto Sans CJK", "Noto Serif CJK", "Source Han", "WenQuanYi"])
-)
-chinese_fonts = list(dict.fromkeys(preferred_fonts + dynamic_fonts))
+
+@st.cache_resource
+def get_plot_lock():
+    return threading.RLock()
+
+
+chinese_fonts = detect_chinese_fonts()
+PLOT_LOCK = get_plot_lock()
 
 plt.rcParams["font.family"] = "sans-serif"
 plt.rcParams["font.sans-serif"] = (chinese_fonts or CHINESE_FONT_CANDIDATES) + ["Times New Roman", "DejaVu Sans", "Arial"]
 plt.rcParams["axes.unicode_minus"] = False
 
-# 加载模型
-MQ_voting_model = joblib.load(os.path.join(MODELS_DIR, 'MQ_voting_model.joblib'))
-MS_voting_model = joblib.load(os.path.join(MODELS_DIR, 'MS_voting_model.joblib'))
-FV_voting_model = joblib.load(os.path.join(MODELS_DIR, 'FV_voting_model.joblib'))
+def validate_artifact(path: Path) -> dict:
+    """Validate that an artifact exists and is not a Git LFS pointer."""
+    if not path.is_file():
+        raise FileNotFoundError(f"缺少模型文件：{path.name}")
 
-# ✅ 使用 dill 加载 explainer
-with open(os.path.join(MODELS_DIR, 'MQ_explainer.dill'), 'rb') as f:
-    MQ_explainer_model = dill.load(f)
+    size = path.stat().st_size
+    with path.open("rb") as stream:
+        header = stream.read(200)
+    if header.startswith(b"version https://git-lfs.github.com/spec/v1"):
+        raise RuntimeError(f"{path.name} 仍是 Git LFS 指针，模型内容未下载")
+    if size == 0:
+        raise RuntimeError(f"{path.name} 是空文件")
+    return {"file": path.name, "size_mb": round(size / 1024 / 1024, 2), "status": "可用"}
 
-with open(os.path.join(MODELS_DIR, 'MS_explainer.dill'), 'rb') as f:
-    MS_explainer_model = dill.load(f)
 
-with open(os.path.join(MODELS_DIR, 'FV_explainer.dill'), 'rb') as f:
-    FV_explainer_model = dill.load(f)
+@st.cache_resource(show_spinner="正在加载预测模型和解释器...")
+def load_artifacts():
+    diagnostics = []
+    artifacts = {}
+    for target in ("MQ", "MS", "FV"):
+        path = MODELS_DIR / MODEL_FILES[f"{target} model"]
+        diagnostics.append(validate_artifact(path))
+        artifacts[f"{target}_model"] = joblib.load(path)
+    scaler_path = MODELS_DIR / MODEL_FILES["scaler"]
+    diagnostics.append(validate_artifact(scaler_path))
+    artifacts["scaler"] = joblib.load(scaler_path)
 
-scaler = joblib.load(os.path.join(MODELS_DIR, 'scaler.joblib'))
-# 特征列表（与训练时一致）
-features = ['Pe', 'Du', 'SP', 'AC', 'AV', 'VMA', 'VFA', 'Ag2.36', 'Ag4.75', 'Ag9.5',
-            'FT', 'FC', 'FL', 'TS', 'MT']
+    for target in ("MQ", "MS", "FV"):
+        path = MODELS_DIR / MODEL_FILES[f"{target} explainer"]
+        try:
+            diagnostics.append(validate_artifact(path))
+            with path.open("rb") as stream:
+                artifacts[f"{target}_explainer"] = dill.load(stream)
+        except Exception as exc:
+            artifacts[f"{target}_explainer"] = None
+            diagnostics.append({"file": path.name, "size_mb": None, "status": f"解释不可用：{type(exc).__name__}"})
+    return artifacts, diagnostics
 
-# 设置页面
-st.set_page_config(page_title="多目标预测系统", layout="wide")
+
+@st.cache_data
+def load_training_domain():
+    with DOMAIN_PATH.open("r", encoding="utf-8") as stream:
+        domain = json.load(stream)
+    if domain.get("feature_order") != FEATURES:
+        raise ValueError("training_domain.json 的特征顺序与部署模型不一致")
+    return domain
+
+
+try:
+    ARTIFACTS, artifact_diagnostics = load_artifacts()
+    training_domain = load_training_domain()
+except Exception as exc:
+    st.error("模型资源加载失败，应用暂时无法提供预测。请检查部署日志和 Git LFS 模型文件。")
+    with st.expander("部署诊断信息", expanded=True):
+        st.code(f"{type(exc).__name__}: {exc}")
+        st.write({name: filename for name, filename in MODEL_FILES.items()})
+    st.stop()
+
+MQ_voting_model = ARTIFACTS["MQ_model"]
+MS_voting_model = ARTIFACTS["MS_model"]
+FV_voting_model = ARTIFACTS["FV_model"]
+MQ_explainer_model = ARTIFACTS["MQ_explainer"]
+MS_explainer_model = ARTIFACTS["MS_explainer"]
+FV_explainer_model = ARTIFACTS["FV_explainer"]
+scaler = ARTIFACTS["scaler"]
+
 st.markdown(
     "<div style='background-color:#007BFF;padding:1px;border-radius:5px;text-align:center;'>"
     "<h3 style='color:white;margin:0;font-size:30px;'>马歇尔模量 (MQ)、稳定度 (MS) 与流值 (FV) 预测系统</h3>"
     "</div>",
     unsafe_allow_html=True
 )
+st.caption("本工具用于材料配合比初筛与科研辅助，不替代标准试验、工程设计审查或现场验证。")
 # 1、特征输入
 st.markdown(
     "<div style='background-color:orange;padding:1px 10px;border-radius:5px;display:inline-block;margin-top:20px;margin-bottom:20px;'>"
@@ -142,6 +222,83 @@ def styled_selectbox(label, options, index=0, format_func=None, key=None, label_
     )
 
 
+def validate_inputs(values):
+    errors = []
+    if not values["Ag2.36"] <= values["Ag4.75"] <= values["Ag9.5"]:
+        errors.append("集料级配应满足 Ag2.36 ≤ Ag4.75 ≤ Ag9.5。")
+
+    aggregate_content = 100.0 - values["AC"] - values["FC"]
+    if aggregate_content <= 0:
+        errors.append("沥青与纤维含量之和必须小于 100%。")
+    else:
+        minimum_ag236 = 0.062 * aggregate_content
+        if values["Ag2.36"] < minimum_ag236 or values["Ag2.36"] > aggregate_content:
+            errors.append(
+                "为保证 LCA 各组分非负，Ag2.36 应位于 "
+                f"{minimum_ag236:.2f}% 至 {aggregate_content:.2f}% 之间。"
+            )
+    return errors
+
+
+def find_domain_warnings(values):
+    warnings = []
+    for feature, limits in training_domain["numeric_features"].items():
+        value = float(values[feature])
+        if value < limits["min"] or value > limits["max"]:
+            warnings.append(
+                f"{feature}={value:g} 超出数据库观测范围 "
+                f"[{limits['min']:g}, {limits['max']:g}]"
+            )
+    if values["FT"] not in training_domain["categorical_features"]["FT"]["values"]:
+        warnings.append(f"FT={values['FT']} 不属于训练数据库中的纤维类别")
+    return warnings
+
+
+def calculate_shap_results(original_input):
+    results = {}
+    explainers = {
+        "MQ": MQ_explainer_model,
+        "MS": MS_explainer_model,
+        "FV": FV_explainer_model,
+    }
+    for target, explainer in explainers.items():
+        if explainer is None:
+            results[target] = {
+                "values": None,
+                "base_value": None,
+                "error": "解释器未能加载；预测功能仍可使用。",
+            }
+            continue
+        try:
+            values = np.asarray(explainer.shap_values(original_input))
+            results[target] = {
+                "values": values if values.ndim == 1 else values[0],
+                "base_value": float(np.asarray(explainer.expected_value).reshape(-1)[0]),
+                "error": None,
+            }
+        except Exception as exc:
+            results[target] = {
+                "values": None,
+                "base_value": None,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+    return results
+
+
+with st.expander("部署诊断信息"):
+    st.write(
+        {
+            "Python": sys.version.split()[0],
+            "Streamlit": st.__version__,
+            "scikit-learn": sklearn.__version__,
+            "SHAP": shap.__version__,
+            "特征顺序": FEATURES,
+            "训练数据行数": training_domain["source"]["rows"],
+        }
+    )
+    st.dataframe(pd.DataFrame(artifact_diagnostics), hide_index=True, use_container_width=True)
+
+
 # 创建三列布局
 col1, col2, col3 = st.columns(3)
 
@@ -188,8 +345,15 @@ with col3:
                              label_fontsize="28px", key="mt")
 
 # 构建输入数据
-input_data = [[Pe, Du, SP, AC, AV, VMA, VFA, Ag2_36, Ag4_75, Ag9_5,
-               FT, FC, FL, TS, MT]]
+input_values = {
+    "Pe": Pe, "Du": Du, "SP": SP, "AC": AC, "AV": AV, "VMA": VMA,
+    "VFA": VFA, "Ag2.36": Ag2_36, "Ag4.75": Ag4_75, "Ag9.5": Ag9_5,
+    "FT": FT, "FC": FC, "FL": FL, "TS": TS, "MT": MT,
+}
+input_frame = pd.DataFrame([[input_values[name] for name in FEATURES]], columns=FEATURES)
+domain_warnings = find_domain_warnings(input_values)
+if domain_warnings:
+    st.warning("当前输入超出训练数据库的观测范围，预测不确定性可能增加：\n\n- " + "\n- ".join(domain_warnings))
 
 st.markdown("""
 <style>
@@ -203,23 +367,33 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 status_placeholder = st.empty()
+prediction_submitted = False
 if st.button("预测三个目标", use_container_width=True):
-    # 创建状态提示框
-    status_placeholder.info("正在计算...")
+    validation_errors = validate_inputs(input_values)
+    if validation_errors:
+        for key in ("mq_prediction", "ms_prediction", "fv_prediction", "input_data", "scaled_input", "shap_results"):
+            st.session_state.pop(key, None)
+        status_placeholder.error("输入校验未通过：\n\n- " + "\n- ".join(validation_errors))
+    else:
+        status_placeholder.info("正在计算...")
+        try:
+            scaled_input = scaler.transform(input_frame)
+            scaled_frame = pd.DataFrame(scaled_input, columns=FEATURES)
+            mq_prediction = MQ_voting_model.predict(scaled_input)[0]
+            ms_prediction = MS_voting_model.predict(scaled_input)[0]
+            fv_prediction = FV_voting_model.predict(scaled_input)[0]
 
-    # 标准化输入
-    scaled_input = scaler.transform(input_data)
-
-    # 分别预测三个目标
-    mq_prediction = MQ_voting_model.predict(scaled_input)[0]
-    ms_prediction = MS_voting_model.predict(scaled_input)[0]
-    fv_prediction = FV_voting_model.predict(scaled_input)[0]
-
-    # 存储结果
-    st.session_state['mq_prediction'] = mq_prediction
-    st.session_state['ms_prediction'] = ms_prediction
-    st.session_state['fv_prediction'] = fv_prediction
-    st.session_state['input_data'] = input_data
+            st.session_state["mq_prediction"] = float(mq_prediction)
+            st.session_state["ms_prediction"] = float(ms_prediction)
+            st.session_state["fv_prediction"] = float(fv_prediction)
+            st.session_state["input_data"] = input_frame.values.tolist()
+            st.session_state["scaled_input"] = scaled_frame.values.tolist()
+            st.session_state["shap_results"] = calculate_shap_results(input_frame.values.astype(float))
+            prediction_submitted = True
+        except Exception as exc:
+            status_placeholder.error("预测失败，请查看部署诊断信息。")
+            with st.expander("预测错误详情", expanded=True):
+                st.code(f"{type(exc).__name__}: {exc}")
 
 # 2、显示结果
 st.markdown(
@@ -228,6 +402,14 @@ st.markdown(
     "</div>",
     unsafe_allow_html=True
 )
+if "mq_prediction" in st.session_state and not np.allclose(
+    input_frame.values.astype(float),
+    np.asarray(st.session_state["input_data"], dtype=float),
+    rtol=0,
+    atol=1e-12,
+):
+    st.warning("输入参数已发生变化，下方仍显示上一次成功预测的结果；请重新点击“预测三个目标”。")
+
 if 'mq_prediction' in st.session_state:
     col_mq, col_ms, col_fv = st.columns(3)
 
@@ -255,6 +437,20 @@ if 'mq_prediction' in st.session_state:
             unsafe_allow_html=True
         )
 
+    with st.expander("本次输入与标准化结果"):
+        st.write("原始输入")
+        st.dataframe(
+            pd.DataFrame(st.session_state["input_data"], columns=FEATURES),
+            hide_index=True,
+            use_container_width=True,
+        )
+        st.write("经训练 scaler 标准化后的输入")
+        st.dataframe(
+            pd.DataFrame(st.session_state["scaled_input"], columns=FEATURES),
+            hide_index=True,
+            use_container_width=True,
+        )
+
 # 3、SHAP分析
 st.markdown(
     "<div style='background-color:orange;padding:1px 5px;border-radius:5px;display:inline-block;margin-top:20px;margin-bottom:20px;'>"
@@ -264,112 +460,70 @@ st.markdown(
 )
 
 if 'mq_prediction' in st.session_state:
-    # 获取原始输入数据（不经过标准化）
-    original_input = np.array(st.session_state['input_data'])
+    st.info(
+        "SHAP 图由各目标对应的代理树模型生成，用于说明模型学习到的局部关联；"
+        "它不等同于完整 Voting 集成的严格贡献，也不代表因果关系。"
+    )
+    original_input = np.asarray(st.session_state["input_data"], dtype=float)
+    shap_results = st.session_state.get("shap_results") or calculate_shap_results(original_input)
+    st.session_state["shap_results"] = shap_results
 
-    # 创建三列展示每个模型的 SHAP 图
-    col1, col2, col3 = st.columns(3)
+    plt.rcParams.update({"font.size": 30, "xtick.labelsize": 30})
+    force_columns = st.columns(3)
+    for column, target in zip(force_columns, ("MQ", "MS", "FV")):
+        with column:
+            st.write(f"### SHAP 力图 - {target}")
+            result = shap_results[target]
+            if result["error"]:
+                st.warning(f"{target} 的 SHAP 解释暂不可用，预测结果不受影响。")
+                with st.expander(f"{target} SHAP 错误详情"):
+                    st.code(result["error"])
+            else:
+                try:
+                    with PLOT_LOCK:
+                        force_fig = shap.force_plot(
+                            result["base_value"],
+                            result["values"],
+                            feature_names=FEATURES,
+                            matplotlib=True,
+                            show=False,
+                        )
+                        st.pyplot(force_fig, clear_figure=True)
+                        plt.close(force_fig)
+                except Exception as exc:
+                    st.warning(f"{target} 力图绘制失败，预测结果不受影响。")
+                    st.code(f"{type(exc).__name__}: {exc}")
 
-    with col1:
-        st.write("### SHAP 力图 - MQ")
-        mq_shap_values = MQ_explainer_model.shap_values(original_input)[0]
-        plt.rcParams.update({
-            'font.size': 30,
-            'xtick.labelsize': 30,
-        })
-
-        # 使用 SHAP 内部创建的 figure，不手动传入 fig 或 ax
-        force_fig = shap.force_plot(
-            MQ_explainer_model.expected_value[0],
-            mq_shap_values,
-            feature_names=features,
-            matplotlib=True,
-            show=False
-        )
-
-        # 在 Streamlit 中显示 figure，并在显示后清除
-        st.pyplot(force_fig, clear_figure=True)
-
-    with col2:
-        st.write("### SHAP 力图 - MS")
-        ms_shap_values = MS_explainer_model.shap_values(original_input)[0]
-
-        force_fig = shap.force_plot(
-            MS_explainer_model.expected_value[0],
-            ms_shap_values,
-            feature_names=features,
-            matplotlib=True,
-            show=False
-        )
-
-        st.pyplot(force_fig, clear_figure=True)
-
-    with col3:
-        st.write("### SHAP 力图 - FV")
-        fv_shap_values = FV_explainer_model.shap_values(original_input)[0]
-
-        force_fig = shap.force_plot(
-            FV_explainer_model.expected_value[0],
-            fv_shap_values,
-            feature_names=features,
-            matplotlib=True,
-            show=False
-        )
-
-        st.pyplot(force_fig, clear_figure=True)
-
-    # 添加瀑布图（修改后，不再使用 ax 参数）
-    col4, col5, col6 = st.columns(3)
-
-    with col4:
-        st.write("### SHAP 瀑布图 - MQ")
-        plt.figure()
-        shap.plots.waterfall(
-            shap.Explanation(
-                values=mq_shap_values,
-                base_values=MQ_explainer_model.expected_value[0],
-                data=original_input[0],
-                feature_names=features
-            ),
-            max_display=15,
-            show=False
-        )
-        st.pyplot(plt.gcf())
-        plt.close()
-
-    with col5:
-        st.write("### SHAP 瀑布图 - MS")
-        plt.figure()
-        shap.plots.waterfall(
-            shap.Explanation(
-                values=ms_shap_values,
-                base_values=MS_explainer_model.expected_value[0],
-                data=original_input[0],
-                feature_names=features
-            ),
-            max_display=15,
-            show=False
-        )
-        st.pyplot(plt.gcf())
-        plt.close()
-
-    with col6:
-        st.write("### SHAP 瀑布图 - FV")
-        plt.figure()
-        shap.plots.waterfall(
-            shap.Explanation(
-                values=fv_shap_values,
-                base_values=FV_explainer_model.expected_value[0],
-                data=original_input[0],
-                feature_names=features
-            ),
-            max_display=15,
-            show=False
-        )
-        st.pyplot(plt.gcf())
-        plt.close()
+    waterfall_columns = st.columns(3)
+    for column, target in zip(waterfall_columns, ("MQ", "MS", "FV")):
+        with column:
+            st.write(f"### SHAP 瀑布图 - {target}")
+            result = shap_results[target]
+            if result["error"]:
+                st.caption("解释器不可用，已跳过该图。")
+            else:
+                try:
+                    with PLOT_LOCK:
+                        waterfall_fig = plt.figure()
+                        shap.plots.waterfall(
+                            shap.Explanation(
+                                values=result["values"],
+                                base_values=result["base_value"],
+                                data=original_input[0],
+                                feature_names=FEATURES,
+                            ),
+                            max_display=15,
+                            show=False,
+                        )
+                        st.pyplot(waterfall_fig)
+                        plt.close(waterfall_fig)
+                except Exception as exc:
+                    st.warning(f"{target} 瀑布图绘制失败，预测结果不受影响。")
+                    st.code(f"{type(exc).__name__}: {exc}")
 
 # 定义每个组分的成本、碳足迹和隐含能参数
+USD_TO_CNY = 6.78
+
 inventory_data = {
     'Fiber': {
         'Glass fiber': {'cost': 0.63, 'carbon_footprint': 2.04, 'energy_consumption': 48.33},
@@ -497,6 +651,13 @@ def calculate_lca_components(AC, FC, Ag2_36, FT):
 
 
 def plot_contribution_pie_chart(contributions, labels, title, title_fontsize=22):  # 新增参数
+    contributions = np.asarray(contributions, dtype=float)
+    if not np.all(np.isfinite(contributions)):
+        raise ValueError("贡献值包含非有限数值")
+    if np.any(contributions < 0):
+        raise ValueError("贡献值不能为负数")
+    if contributions.sum() <= 0:
+        raise ValueError("贡献值之和必须大于零")
     fig, ax = plt.subplots(figsize=(6, 6))
 
     wedges, texts, autotexts = ax.pie(
@@ -530,107 +691,107 @@ st.markdown(
     unsafe_allow_html=True
 )
 
-if 'mq_prediction' in st.session_state:
-    original_input = np.array(st.session_state['input_data'])[0]  # 获取原始输入数据
+def render_lca_results(original_input, mq_value):
+    ac = original_input[3]
+    fc = original_input[11]
+    ag2_36 = original_input[7]
+    ft_value = int(original_input[10])
+    lca_result = calculate_lca_components(ac, fc, ag2_36, ft_value)
 
-    # 提取需要的参数
-    AC = original_input[3]
-    FC = original_input[11]
-    Ag2_36 = original_input[7]
-    FT_value = int(original_input[10])
-    mq_value = st.session_state['mq_prediction']
+    mq_normalized_cost = lca_result["Total cost"] / mq_value
+    mq_normalized_carbon = lca_result["Total carbon footprint"] / mq_value
+    mq_normalized_energy = lca_result["Total energy consumption"] / mq_value
+    total_cost_cny = lca_result["Total cost"] * USD_TO_CNY
+    mq_normalized_cost_cny = mq_normalized_cost * USD_TO_CNY
 
-    # 调用计算函数
-    lca_result = calculate_lca_components(AC, FC, Ag2_36, FT_value)
-
-    # 计算 MQ-normalized 的各项指标
-    mq_normalized_cost = lca_result['Total cost'] / mq_value
-    mq_normalized_carbon_footprint = lca_result['Total carbon footprint'] / mq_value
-    mq_normalized_energy_consumption = lca_result['Total energy consumption'] / mq_value
-
-    # 显示结果
     st.header("样品组成")
-    col1, col2, col3 = st.columns(3)
-    with col1:
+    composition_columns = st.columns(3)
+    with composition_columns[0]:
         styled_metric("沥青用量", f"{lca_result['AC']:.2f} %")
         styled_metric("粗集料含量", f"{lca_result['Coarse content']:.2f} %")
-
-    with col2:
+    with composition_columns[1]:
         styled_metric("纤维含量", f"{lca_result['FC']:.2f} %")
         styled_metric("细集料含量", f"{lca_result['Fine content']:.2f} %")
-
-    with col3:
-        styled_metric("纤维类型", fiber_type_mapping.get(FT_value, "未知"))
+    with composition_columns[2]:
+        styled_metric("纤维类型", fiber_type_mapping.get(ft_value, "未知"))
         styled_metric("矿粉含量", f"{lca_result['Filler content']:.2f} %")
 
-    # 显示 Total 和 MQ-normalized 的结果
     st.header("LCA 结果")
-    col4, col5, col6 = st.columns(3)
-    with col4:
-        styled_metric("总成本", f"{lca_result['Total cost']:.2f} USD/Kg")
-        styled_metric("MQ 归一化成本", f"{mq_normalized_cost:.2f} USD/(kN/mm)")
+    st.caption(f"成本按固定汇率 1 USD = {USD_TO_CNY:.2f} CNY 换算，仅用于界面展示。")
+    result_columns = st.columns(3)
+    with result_columns[0]:
+        styled_metric("总成本", f"{total_cost_cny:.2f} CNY/kg")
+        styled_metric("MQ 归一化成本", f"{mq_normalized_cost_cny:.2f} CNY/(kN/mm)")
+    with result_columns[1]:
+        styled_metric("总碳足迹", f"{lca_result['Total carbon footprint']:.2f} kg/kg")
+        styled_metric("MQ 归一化碳足迹", f"{mq_normalized_carbon:.2f} kg/(kN/mm)")
+    with result_columns[2]:
+        styled_metric("总能耗", f"{lca_result['Total energy consumption']:.2f} MJ/kg")
+        styled_metric("MQ 归一化能耗", f"{mq_normalized_energy:.2f} MJ/(kN/mm)")
 
-    with col5:
-        styled_metric("总碳足迹", f"{lca_result['Total carbon footprint']:.2f} kg/Kg")
-        styled_metric("MQ 归一化碳足迹", f"{mq_normalized_carbon_footprint:.2f} kg/(kN/mm)")
+    labels = ["沥青", "纤维", "粗集料", "细集料", "矿粉"]
+    fiber_params = get_fiber_params(ft_value)
+    contribution_sets = {
+        "成本贡献": [
+            lca_result["AC"] * inventory_data["Asphalt"]["cost"] / 100,
+            lca_result["FC"] * fiber_params["cost"] / 100,
+            lca_result["Coarse content"] * inventory_data["Coarse aggregate"]["cost"] / 100,
+            lca_result["Fine content"] * inventory_data["Fine aggregate"]["cost"] / 100,
+            lca_result["Filler content"] * inventory_data["Filler"]["cost"] / 100,
+        ],
+        "碳足迹贡献": [
+            lca_result["AC"] * inventory_data["Asphalt"]["carbon_footprint"] / 100,
+            lca_result["FC"] * fiber_params["carbon_footprint"] / 100,
+            lca_result["Coarse content"] * inventory_data["Coarse aggregate"]["carbon_footprint"] / 100,
+            lca_result["Fine content"] * inventory_data["Fine aggregate"]["carbon_footprint"] / 100,
+            lca_result["Filler content"] * inventory_data["Filler"]["carbon_footprint"] / 100,
+        ],
+        "能耗贡献": [
+            lca_result["AC"] * inventory_data["Asphalt"]["energy_consumption"] / 100,
+            lca_result["FC"] * fiber_params["energy_consumption"] / 100,
+            lca_result["Coarse content"] * inventory_data["Coarse aggregate"]["energy_consumption"] / 100,
+            lca_result["Fine content"] * inventory_data["Fine aggregate"]["energy_consumption"] / 100,
+            lca_result["Filler content"] * inventory_data["Filler"]["energy_consumption"] / 100,
+        ],
+    }
 
-    with col6:
-        styled_metric("总能耗", f"{lca_result['Total energy consumption']:.2f} MJ/Kg")
-        styled_metric("MQ 归一化能耗",
-                      f"{mq_normalized_energy_consumption:.2f} MJ/(kN/mm)")
-
-    # 定义各项贡献值和标签
-    contribution_labels = ['沥青', '纤维', '粗集料', '细集料', '矿粉']
-
-    # 总成本贡献值
-    cost_contributions = [
-        lca_result['AC'] * inventory_data['Asphalt']['cost'] / 100,
-        lca_result['FC'] * get_fiber_params(FT_value)['cost'] / 100 if FT_value else 0,
-        lca_result['Coarse content'] * inventory_data['Coarse aggregate']['cost'] / 100,
-        lca_result['Fine content'] * inventory_data['Fine aggregate']['cost'] / 100,
-        lca_result['Filler content'] * inventory_data['Filler']['cost'] / 100
-    ]
-
-    # 碳足迹贡献值
-    carbon_footprint_contributions = [
-        lca_result['AC'] * inventory_data['Asphalt']['carbon_footprint'] / 100,
-        lca_result['FC'] * get_fiber_params(FT_value)['carbon_footprint'] / 100 if FT_value else 0,
-        lca_result['Coarse content'] * inventory_data['Coarse aggregate']['carbon_footprint'] / 100,
-        lca_result['Fine content'] * inventory_data['Fine aggregate']['carbon_footprint'] / 100,
-        lca_result['Filler content'] * inventory_data['Filler']['carbon_footprint'] / 100
-    ]
-
-    # 隐含能贡献值
-    energy_consumption_contributions = [
-        lca_result['AC'] * inventory_data['Asphalt']['energy_consumption'] / 100,
-        lca_result['FC'] * get_fiber_params(FT_value)['energy_consumption'] / 100 if FT_value else 0,
-        lca_result['Coarse content'] * inventory_data['Coarse aggregate']['energy_consumption'] / 100,
-        lca_result['Fine content'] * inventory_data['Fine aggregate']['energy_consumption'] / 100,
-        lca_result['Filler content'] * inventory_data['Filler']['energy_consumption'] / 100
-    ]
-
-    # 绘制并展示饼状图
     st.header("贡献占比饼图")
     plt.rcParams.update({
-        'font.size': 18,
-        'axes.titlesize': 20,
-        'axes.labelsize': 18,
-        'xtick.labelsize': 16,
-        'ytick.labelsize': 16
+        "font.size": 18,
+        "axes.titlesize": 20,
+        "axes.labelsize": 18,
+        "xtick.labelsize": 16,
+        "ytick.labelsize": 16,
     })
+    chart_columns = st.columns(3)
+    for column, (title, contributions) in zip(chart_columns, contribution_sets.items()):
+        with column:
+            try:
+                with PLOT_LOCK:
+                    figure = plot_contribution_pie_chart(contributions, labels, title)
+                    st.pyplot(figure)
+                    plt.close(figure)
+            except Exception as exc:
+                st.warning(f"{title}暂无法绘制。")
+                st.code(f"{type(exc).__name__}: {exc}")
 
-    col7, col8, col9 = st.columns(3)
-    with col7:
-        cost_fig = plot_contribution_pie_chart(cost_contributions, contribution_labels, "成本贡献")
-        st.pyplot(cost_fig)
 
-    with col8:
-        carbon_footprint_fig = plot_contribution_pie_chart(carbon_footprint_contributions, contribution_labels,
-                                                           "碳足迹贡献")
-        st.pyplot(carbon_footprint_fig)
+if "mq_prediction" in st.session_state:
+    original_input = np.asarray(st.session_state["input_data"], dtype=float)[0]
+    stored_values = dict(zip(FEATURES, original_input))
+    lca_errors = validate_inputs(stored_values)
+    mq_value = float(st.session_state["mq_prediction"])
+    if lca_errors:
+        st.warning("LCA 输入校验未通过，已跳过组成计算和饼图：\n\n- " + "\n- ".join(lca_errors))
+    elif not np.isfinite(mq_value) or mq_value <= 0:
+        st.warning("预测 MQ 必须大于零，已跳过 MQ 归一化 LCA 指标。")
+    else:
+        try:
+            render_lca_results(original_input, mq_value)
+        except Exception as exc:
+            st.warning("LCA 计算暂不可用，但三目标预测结果仍然有效。")
+            with st.expander("LCA 错误详情"):
+                st.code(f"{type(exc).__name__}: {exc}")
 
-    with col9:
-        energy_consumption_fig = plot_contribution_pie_chart(energy_consumption_contributions, contribution_labels,
-                                                             "能耗贡献")
-        st.pyplot(energy_consumption_fig)
-    status_placeholder.success("计算完成")
+if prediction_submitted:
+    status_placeholder.success("三目标预测与页面计算完成")

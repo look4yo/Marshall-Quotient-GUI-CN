@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "source": {
+    "file": "data/raw/fiber_reinforced_asphalt_concrete_dataset.xlsx",
+    "sheet": "Sheet1",
+    "rows": 2490,
+    "sha256": "cfd2e2b2cd9c96d8e7a763a524e575ea2e6f580bedf402157ab3d191caedb7d0"
+  },
+  "feature_order": [
+    "Pe", "Du", "SP", "AC", "AV", "VMA", "VFA", "Ag2.36", "Ag4.75",
+    "Ag9.5", "FT", "FC", "FL", "TS", "MT"
+  ],
+  "numeric_features": {
+    "Pe": {"min": 37.0, "max": 98.0},
+    "Du": {"min": 50.33, "max": 182.0},
+    "SP": {"min": 41.0, "max": 88.5},
+    "AC": {"min": 2.85, "max": 10.388},
+    "AV": {"min": 0.03, "max": 21.73},
+    "VMA": {"min": 8.333333333333222, "max": 62.959076600209826},
+    "VFA": {"min": 13.2394366197183, "max": 99.64},
+    "Ag2.36": {"min": 7.5, "max": 85.0},
+    "Ag4.75": {"min": 17.32, "max": 95.0},
+    "Ag9.5": {"min": 35.0, "max": 100.0},
+    "FC": {"min": 0.0, "max": 6.943780540077156},
+    "FL": {"min": 0.0, "max": 125.0},
+    "TS": {"min": 0.084, "max": 4900.0},
+    "MT": {"min": 155.0, "max": 3500.0}
+  },
+  "categorical_features": {
+    "FT": {
+      "values": [1, 2, 3, 4, 5, 6],
+      "labels": {
+        "1": "玻璃纤维",
+        "2": "矿物纤维",
+        "3": "塑料纤维",
+        "4": "钢纤维",
+        "5": "碳纤维",
+        "6": "生物纤维"
+      },
+      "counts": {"1": 206, "2": 298, "3": 1046, "4": 166, "5": 165, "6": 609}
+    }
+  }
+}
